@@ -1,0 +1,1 @@
+/report/closed-by-agent
