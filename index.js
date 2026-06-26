@@ -1,23 +1,165 @@
+const axios = require("axios");
+const jwt = require("jsonwebtoken");
+const cookieParser = require("cookie-parser");
+require("dotenv").config();
 const express = require("express");
 const app = express();
 
 const cors = require("cors");
 const corsOptions = {
-  origin: "*",
+  origin: `${process.env.FRONTEND_URL}`,
   credentials: true,
   optionSuccessStatus: 200,
 };
 
 app.use(cors(corsOptions));
 app.use(express.json());
+app.use(cookieParser());
 
 const { initializeDatabase } = require("./db/db.connect");
-
 const Lead = require("./models/lead.model");
 const SalesAgent = require("./models/salesAgent.model");
 const Comment = require("./models/comment.model");
+const Neraxis_User = require("./models/user.model")
 
 initializeDatabase();
+
+// google auth
+
+const verifyUser = (req, res, next) => {
+  try {
+    const token = req.cookies.token;
+
+    if (!token) {
+      return res.status(401).json({ error: "Not logged in" });
+    }
+
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+    req.user = decoded;
+
+    next();
+  } catch (error) {
+    return res.status(401).json({ error: "Invalid token" });
+  }
+};
+
+
+app.get("/auth/google", (req, res) => {
+  const googleAuthUrl = `https://accounts.google.com/o/oauth2/auth?client_id=${process.env.GOOGLE_CLIENT_ID}&redirect_uri=${process.env.BACKEND_URL}/auth/google/callback&response_type=code&scope=profile email`;
+
+  res.redirect(googleAuthUrl);
+});
+
+app.get("/auth/google/callback", async (req, res) => {
+  const { code } = req.query;
+  if (!code) {
+    return res.status(400).send("Authorization code not provided");
+  }
+
+  let accessToken;
+
+  try {
+    const tokenResponse = await axios.post(
+      "https://oauth2.googleapis.com/token",
+      new URLSearchParams({
+        client_id: process.env.GOOGLE_CLIENT_ID,
+        client_secret: process.env.GOOGLE_CLIENT_SECRET,
+        code,
+        redirect_uri: `${process.env.BACKEND_URL}/auth/google/callback`,
+        grant_type: "authorization_code",
+      }),
+      {
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      },
+    );
+
+    accessToken = tokenResponse.data.access_token;
+
+    const userRes = await axios.get(
+      "https://www.googleapis.com/oauth2/v2/userinfo",
+      {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
+      },
+    );
+
+    const user = userRes.data;
+
+    const { id, email, name } = userRes.data;
+
+    let dbUser = await Neraxis_User.findOne({ googleId: id });
+    if (!dbUser) {
+      dbUser = await Neraxis_User.create({
+        googleId: id,
+        email,
+        name,
+      });
+    }
+
+    console.log("DB User:", dbUser);
+
+    const token = jwt.sign({ userId: dbUser._id }, process.env.JWT_SECRET, {
+      expiresIn: "1d",
+    });
+
+    res.cookie("token", token, {
+  httpOnly: true,
+  secure: true,
+  sameSite: "None",
+  path: "/",
+  maxAge: 24 * 60 * 60 * 1000,
+});
+
+    return res.redirect(`${process.env.FRONTEND_URL}`);
+  } catch (error) {
+    console.error(
+      "Error exchanging authorization code for access token:",
+      error,
+    );
+    return res
+      .status(500)
+      .send("Failed to exchange authorization code for access token");
+  }
+});
+
+
+app.get("/auth/me", verifyUser, async (req, res) => {
+  try {
+    const user = await Neraxis_User.findById(req.user.userId).select(
+      "name email",
+    );
+
+    if (!user) {
+      return res.status(404).json({ error: "User not found" });
+    }
+
+    res.json({
+      success: true,
+      user,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: "Failed to fetch user",
+    });
+  }
+});
+
+app.post("/auth/logout", (req, res) => {
+  res.clearCookie("token", {
+    httpOnly: true,
+    secure: true,
+    sameSite: "None",
+    path: "/",
+  });
+
+  res.json({
+    success: true,
+    message: "Logged out",
+  });
+});
 
 // SalesAgent apis
 // get SalesAgent
@@ -31,7 +173,7 @@ async function getAllAgents() {
   }
 }
 
-app.get("/agents", async (req, res) => {
+app.get("/agents", verifyUser, async (req, res) => {
   try {
     const agents = await getAllAgents();
     if (agents.length != 0) {
@@ -55,7 +197,7 @@ async function getAgentDetailsById(agentId) {
   }
 }
 
-app.get("/agents/:id", async (req, res) => {
+app.get("/agents/:id", verifyUser, async (req, res) => {
   try {
     const agentData = await getAgentDetailsById(req.params.id);
     if (agentData) {
@@ -80,7 +222,7 @@ async function createNewAgent(newAgent) {
   }
 }
 
-app.post("/agents", async (req, res) => {
+app.post("/agents", verifyUser, async (req, res) => {
   try {
     const savedAgent = await createNewAgent(req.body);
     res.status(201).json({
@@ -115,7 +257,7 @@ async function deleteAgent(agentId) {
   }
 }
 
-app.delete("/agents/:id", async (req, res) => {
+app.delete("/agents/:id", verifyUser, async (req, res) => {
   try {
     const deletedAgent = await deleteAgent(req.params.id);
 
@@ -147,7 +289,7 @@ async function getAllLeads() {
   }
 }
 
-app.get("/leads", async (req, res) => {
+app.get("/leads", verifyUser, async (req, res) => {
   try {
     const leads = await getAllLeads();
     if (leads.length != 0) {
@@ -176,7 +318,7 @@ async function createLead(newLead) {
   }
 }
 
-app.post("/leads", async (req, res) => {
+app.post("/leads", verifyUser, async (req, res) => {
   try {
     const newLead = req.body;
     const savedLead = await createLead(newLead);
@@ -203,7 +345,7 @@ async function getLeadDetails(leadId) {
   }
 }
 
-app.get("/leads/:id", async (req, res) => {
+app.get("/leads/:id", verifyUser, async (req, res) => {
   try {
     const leadData = await getLeadDetails(req.params.id);
     if (leadData) {
@@ -227,7 +369,7 @@ async function deleteLead(leadId) {
   }
 }
 
-app.delete("/leads/:id", async (req, res) => {
+app.delete("/leads/:id", verifyUser, async (req, res) => {
   try {
     const deletedLead = await deleteLead(req.params.id);
 
@@ -282,7 +424,7 @@ async function updateLeadById(leadId, dataToUpdate) {
 //   }
 // }
 
-app.put("/leads/:id", async (req, res) => {
+app.put("/leads/:id", verifyUser, async (req, res) => {
   try {
     const updatedLead = await updateLeadById(req.params.id, req.body);
     if (updatedLead) {
@@ -314,7 +456,7 @@ async function postComment(leadId, agentId, commentText) {
   }
 }
 
-app.post("/leads/:id/comments", async (req, res) => {
+app.post("/leads/:id/comments", verifyUser, async (req, res) => {
   try {
     const { author, commentText } = req.body;
 
@@ -339,7 +481,7 @@ async function getAllCommentsOfLead(leadId) {
   }
 }
 
-app.get("/leads/:id/comments", async (req, res) => {
+app.get("/leads/:id/comments", verifyUser, async (req, res) => {
   try {
     const lead = await getAllCommentsOfLead(req.params.id);
 
@@ -364,7 +506,7 @@ async function getAllLeadsInPipeline() {
   }
 }
 
-app.get("/report/pipeline", async (req, res) => {
+app.get("/report/pipeline", verifyUser, async (req, res) => {
   try {
     const totalLeads = await getAllLeadsInPipeline();
     if (totalLeads) {
@@ -387,7 +529,7 @@ const closedLeadInPipeline = async () => {
   }
 };
 
-app.get("/report/pipeline/closed", async (req, res) => {
+app.get("/report/pipeline/closed", verifyUser, async (req, res) => {
   try {
     const closedLeads = await closedLeadInPipeline();
     if (closedLeads) {
@@ -423,16 +565,17 @@ async function getClosedLeadInWeek() {
   }
 }
 
-app.get("/report/last-week", async (req, res) => {
+app.get("/report/last-week", verifyUser, async (req, res) => {
   try {
     const leadsData = await getClosedLeadInWeek();
-    if (leadsData) {
-      res.json({ totalClosedLastWeek: leadsData });
-    } else {
-      res.status(404).json({ error: "Closed leads not found." });
-    }
+
+    res.json({
+      totalClosedLastWeek: leadsData,
+    });
   } catch (error) {
-    res.status(500).json({ error: "Failed to fetch report of Last week." });
+    res.status(500).json({
+      error: "Failed to fetch report of last week.",
+    });
   }
 });
 
@@ -461,7 +604,7 @@ async function getClosedLeadsByAgents() {
   }
 }
 
-app.get("/report/closed-by-agent", async (req, res) => {
+app.get("/report/closed-by-agent", verifyUser, async (req, res) => {
   try {
     const data = await getClosedLeadsByAgents();
     if (data) {
